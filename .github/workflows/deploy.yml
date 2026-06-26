@@ -1,4 +1,4 @@
-name: Deploy Next.js App to EC2
+name: Deploy Next.js to EC2
 
 on:
   push:
@@ -17,9 +17,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
+      # Optional: Verify the project builds before deployment
       - name: Install Dependencies
         run: npm ci
 
@@ -31,11 +32,14 @@ jobs:
           echo "${{ secrets.EC2_SSH_KEY }}" > private_key.pem
           chmod 600 private_key.pem
 
-      - name: Create Backup On Server
+      - name: Add EC2 to Known Hosts
         run: |
-          ssh -i private_key.pem \
-          -o StrictHostKeyChecking=no \
-          ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} << 'EOF'
+          mkdir -p ~/.ssh
+          ssh-keyscan -H ${{ secrets.EC2_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Backup Existing Application
+        run: |
+          ssh -i private_key.pem ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} << 'EOF'
 
           APP_DIR=/var/www/portfolio
           BACKUP_DIR=/var/www/backups
@@ -45,16 +49,13 @@ jobs:
           if [ -d "$APP_DIR" ]; then
             TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 
-            echo "Creating Backup..."
-
             sudo tar -czf \
-            $BACKUP_DIR/backup_${TIMESTAMP}.tar.gz \
-            -C $APP_DIR .
+              $BACKUP_DIR/backup_${TIMESTAMP}.tar.gz \
+              -C $APP_DIR .
 
-            echo "Backup Created"
+            echo "Backup created."
           fi
 
-          # Keep only last 5 backups
           sudo bash -c "
           ls -tp $BACKUP_DIR/*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm --
           "
@@ -63,33 +64,33 @@ jobs:
 
       - name: Deploy Files
         run: |
-          rsync -rvz \
-            --exclude '.git' \
-            --exclude '.github' \
-            --exclude 'node_modules' \
-            --exclude '.DS_Store' \
-            --exclude 'private_key.pem' \
-            --exclude '.next/cache' \
-            --no-times \
-            -e "ssh -i private_key.pem -o StrictHostKeyChecking=no" \
+          rsync -az --delete \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='node_modules' \
+            --exclude='.next' \
+            --exclude='.env' \
+            --exclude='private_key.pem' \
+            -e "ssh -i private_key.pem" \
             ./ \
             ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }}:/var/www/portfolio/
 
-      - name: Install Dependencies & Restart PM2
+      - name: Install Dependencies, Build & Restart
         run: |
-          ssh -i private_key.pem \
-          -o StrictHostKeyChecking=no \
-          ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} << 'EOF'
+          ssh -i private_key.pem ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} << 'EOF'
 
           cd /var/www/portfolio
 
+          echo "Installing dependencies..."
           npm ci
 
-          if pm2 describe portfolio > /dev/null 2>&1
-          then
-            pm2 restart portfolio
+          echo "Building Next.js..."
+          npm run build
+
+          if pm2 describe portfolio > /dev/null 2>&1; then
+              pm2 restart portfolio
           else
-            pm2 start npm --name "portfolio" -- start
+              pm2 start npm --name portfolio -- start
           fi
 
           pm2 save
@@ -100,29 +101,22 @@ jobs:
         run: |
           sleep 15
 
-
-          
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-          http://${{ secrets.EC2_HOST }})
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://${{ secrets.EC2_HOST }})
 
           echo "HTTP Status: $STATUS"
 
-          if [ "$STATUS" = "200" ] || \
-             [ "$STATUS" = "301" ] || \
-             [ "$STATUS" = "302" ]; then
-            echo "Deployment Successful"
+          if [[ "$STATUS" == "200" || "$STATUS" == "301" || "$STATUS" == "302" ]]; then
+            echo "Deployment successful."
             exit 0
           fi
 
-          echo "Deployment Failed"
+          echo "Deployment failed."
           exit 1
 
-      - name: Rollback On Failure
+      - name: Rollback on Failure
         if: failure()
         run: |
-          ssh -i private_key.pem \
-          -o StrictHostKeyChecking=no \
-          ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} << 'EOF'
+          ssh -i private_key.pem ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} << 'EOF'
 
           APP_DIR=/var/www/portfolio
           BACKUP_DIR=/var/www/backups
@@ -131,19 +125,19 @@ jobs:
 
           if [ -n "$LATEST_BACKUP" ]; then
 
-            echo "Rolling Back..."
+            echo "Rolling back..."
 
-            rm -rf $APP_DIR/*
-
-            tar -xzf $LATEST_BACKUP -C $APP_DIR
+            sudo rm -rf $APP_DIR/*
+            sudo tar -xzf $LATEST_BACKUP -C $APP_DIR
 
             cd $APP_DIR
 
             npm ci
+            npm run build
 
             pm2 restart portfolio
 
-            echo "Rollback Complete"
+            echo "Rollback completed."
 
           fi
 
@@ -153,4 +147,3 @@ jobs:
         if: always()
         run: rm -f private_key.pem
         
-
